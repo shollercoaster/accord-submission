@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""Extract failing task IDs from nl2sql log output.
+
+Usage:
+    ./bin/extract-failures < 100.txt
+    ./bin/nl2sql --dataset spider --data-dir data/spider --tasks "$(./bin/extract-failures < 100.txt)"
+"""
+import re
+import sys
+
+failures = []
+for line in sys.stdin:
+    match = re.search(r'execution match ❌ task_id=(\d+)', line)
+    if match:
+        failures.append(match.group(1))
+
+print(",".join(failures))

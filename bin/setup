@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [OPTIONS]
+
+Setup nl2sql development environment.
+
+Options:
+  -h, --help       Show this help message
+  --with-datasets  Also download real benchmark datasets (Spider 2.0-Lite, BIRD)
+  --datasets-only  Only download datasets (skip venv/deps setup)
+
+Examples:
+  $(basename "$0")                  # Basic setup with test data
+  $(basename "$0") --with-datasets  # Setup + download real datasets
+  $(basename "$0") --datasets-only  # Just download datasets
+EOF
+}
+
+WITH_DATASETS=false
+DATASETS_ONLY=false
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --with-datasets)
+      WITH_DATASETS=true
+      shift
+      ;;
+    --datasets-only)
+      DATASETS_ONLY=true
+      shift
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ "${DATASETS_ONLY}" == "false" ]]; then
+  if ! command -v uv >/dev/null 2>&1; then
+    echo "uv not found. Install: https://astral.sh/uv" >&2
+    exit 1
+  fi
+
+  if [[ ! -d "${ROOT}/.venv" ]]; then
+    uv venv "${ROOT}/.venv"
+  fi
+
+  uv pip install -r "${ROOT}/requirements.txt"
+
+  # Create minimal test dataset for smoke tests
+  SAMPLE_DIR="/tmp/nl2sql-test"
+  if [[ ! -d "${SAMPLE_DIR}" ]]; then
+    mkdir -p "${SAMPLE_DIR}"
+    "${ROOT}/.venv/bin/python" - <<'PY'
+import json
+import pathlib
+import sqlite3
+
+root = pathlib.Path("/tmp/nl2sql-test")
+db = root / "sample.sqlite"
+conn = sqlite3.connect(db)
+cur = conn.cursor()
+cur.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, value INTEGER)")
+cur.executemany(
+    "INSERT INTO items (name, value) VALUES (?, ?)",
+    [("alpha", 10), ("beta", 20), ("gamma", 30)],
+)
+conn.commit()
+conn.close()
+records = [
+    {
+        "id": "1",
+        "question": "list items",
+        "db_id": "sample",
+        "dialect": "sqlite",
+        "db_path": str(db),
+        "sql": "SELECT name FROM items",
+    },
+    {
+        "id": "2",
+        "question": "highest value item",
+        "db_id": "sample",
+        "dialect": "sqlite",
+        "db_path": str(db),
+        "sql": "SELECT name FROM items ORDER BY value DESC LIMIT 1",
+    },
+]
+(root / "dev.json").write_text(json.dumps(records))
+PY
+  fi
+
+  echo "Environment setup complete."
+fi
+
+# Download real datasets if requested
+if [[ "${WITH_DATASETS}" == "true" ]] || [[ "${DATASETS_ONLY}" == "true" ]]; then
+  echo ""
+  echo "Downloading benchmark datasets..."
+  "${ROOT}/bin/setup-datasets" all
+fi
+
+echo ""
+echo "Setup complete!"
+echo ""
+echo "Quick test with sample data:"
+echo "  ${ROOT}/bin/nl2sql --dataset spider2_lite --data-dir /tmp/nl2sql-test --limit 2"
+echo ""
+if [[ "${WITH_DATASETS}" == "true" ]] || [[ "${DATASETS_ONLY}" == "true" ]]; then
+  echo "Run with real datasets:"
+  echo "  ${ROOT}/bin/nl2sql --dataset spider2_lite --data-dir ${ROOT}/data/spider2_lite"
+  echo "  ${ROOT}/bin/nl2sql --dataset bird_minidev --data-dir ${ROOT}/data/bird_minidev"
+else
+  echo "To download real benchmark datasets:"
+  echo "  ${ROOT}/bin/setup-datasets all"
+  echo "  # or: ${ROOT}/bin/setup --with-datasets"
+fi

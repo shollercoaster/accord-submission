@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DATA_DIR="${ROOT}/data"
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [OPTIONS] [DATASETS...]
+
+Download and configure real NL2SQL benchmark datasets.
+
+Datasets:
+  spider         Spider 1.0 (10,181 questions, 200 databases) - needs manual download
+  spider2_lite   Spider 2.0-Lite (SQLite portion only, ~135 tasks)
+  bird_minidev   BIRD Mini-Dev SQLite (500 tasks, 11 databases)
+  all            Download all datasets (default)
+
+Options:
+  -h, --help     Show this help message
+  -d, --dir DIR  Data directory (default: ${ROOT}/data)
+  --clean        Remove existing data before downloading
+
+Examples:
+  $(basename "$0")                    # Download all datasets
+  $(basename "$0") bird_minidev       # Download only BIRD Mini-Dev
+  $(basename "$0") --clean all        # Clean and re-download all
+EOF
+}
+
+DATASETS=()
+CLEAN=false
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -d|--dir)
+      DATA_DIR="$2"
+      shift 2
+      ;;
+    --clean)
+      CLEAN=true
+      shift
+      ;;
+    spider|spider2_lite|bird_minidev|all)
+      DATASETS+=("$1")
+      shift
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ ${#DATASETS[@]} -eq 0 ]]; then
+  DATASETS=("all")
+fi
+
+if [[ " ${DATASETS[*]} " =~ " all " ]]; then
+  DATASETS=("spider" "spider2_lite" "bird_minidev")
+fi
+
+mkdir -p "${DATA_DIR}"
+
+download_spider() {
+  local target="${DATA_DIR}/spider"
+  
+  if [[ "${CLEAN}" == "true" ]] && [[ -d "${target}" ]]; then
+    echo "Cleaning ${target}..."
+    rm -rf "${target}"
+  fi
+  
+  if [[ -f "${target}/train_spider.json" ]]; then
+    echo "Spider 1.0 already exists at ${target}"
+    return 0
+  fi
+  
+  echo ""
+  echo "Spider 1.0 requires manual download (Google Drive):"
+  echo ""
+  echo "  1. Download from: https://drive.google.com/file/d/1403EGqzIDoHMdQF4c9Bkyl7dZLZ5Wt6J/view"
+  echo "  2. Extract to: ${target}/"
+  echo ""
+  echo "Expected structure after extraction:"
+  echo "  ${target}/train_spider.json"
+  echo "  ${target}/dev.json"
+  echo "  ${target}/tables.json"
+  echo "  ${target}/database/  (200 SQLite databases)"
+  echo ""
+  
+  mkdir -p "${target}"
+}
+
+download_spider2_lite() {
+  local target="${DATA_DIR}/spider2_lite"
+  
+  if [[ "${CLEAN}" == "true" ]] && [[ -d "${target}" ]]; then
+    echo "Cleaning ${target}..."
+    rm -rf "${target}"
+  fi
+  
+  if [[ -f "${target}/spider2-lite.jsonl" ]]; then
+    echo "Spider 2.0-Lite already downloaded at ${target}"
+    return 0
+  fi
+  
+  echo "Downloading Spider 2.0-Lite..."
+  mkdir -p "${target}"
+  
+  local tmp_dir
+  tmp_dir=$(mktemp -d)
+  trap "rm -rf ${tmp_dir}" EXIT
+  
+  # Clone only the spider2-lite directory (sparse checkout)
+  cd "${tmp_dir}"
+  git clone --depth 1 --filter=blob:none --sparse https://github.com/xlang-ai/Spider2.git
+  cd Spider2
+  git sparse-checkout set spider2-lite
+  
+  # Copy the data files
+  cp spider2-lite/spider2-lite.jsonl "${target}/"
+  
+  # Copy resource folder if it exists (contains sqlite databases and documents)
+  if [[ -d "spider2-lite/resource" ]]; then
+    cp -r spider2-lite/resource "${target}/"
+  fi
+  
+  # Copy evaluation suite gold SQLs for reference
+  if [[ -d "spider2-lite/evaluation_suite/gold/sql" ]]; then
+    mkdir -p "${target}/gold_sql"
+    cp -r spider2-lite/evaluation_suite/gold/sql/* "${target}/gold_sql/"
+  fi
+  
+  cd "${ROOT}"
+  rm -rf "${tmp_dir}"
+  trap - EXIT
+  
+  echo "Spider 2.0-Lite downloaded to ${target}"
+  echo ""
+  echo "IMPORTANT: Download SQLite databases for local execution:"
+  echo "  1. Download from: https://drive.usercontent.google.com/download?id=1coEVsCZq-Xvj9p2TnhBFoFTsY-UoYGmG"
+  echo "  2. Unzip and move .sqlite files to: ${target}/resource/databases/spider2-localdb/"
+  echo ""
+  echo "For BigQuery/Snowflake tasks (requires cloud credentials):"
+  echo "  - BigQuery: https://github.com/xlang-ai/Spider2/blob/main/assets/Bigquery_Guideline.md"
+  echo "  - Snowflake: https://github.com/xlang-ai/Spider2/blob/main/assets/Snowflake_Guideline.md"
+}
+
+download_bird_minidev() {
+  local target="${DATA_DIR}/bird_minidev"
+  
+  if [[ "${CLEAN}" == "true" ]] && [[ -d "${target}" ]]; then
+    echo "Cleaning ${target}..."
+    rm -rf "${target}"
+  fi
+  
+  if [[ -f "${target}/mini_dev_sqlite.json" ]]; then
+    echo "BIRD Mini-Dev already downloaded at ${target}"
+    return 0
+  fi
+  
+  echo "Downloading BIRD Mini-Dev from HuggingFace..."
+  mkdir -p "${target}"
+  
+  # Download from HuggingFace (fast and reliable)
+  cd "${target}"
+  "${ROOT}/.venv/bin/python" - <<'PY'
+import json
+try:
+    from datasets import load_dataset
+    ds = load_dataset("birdsql/bird_mini_dev", split="mini_dev_sqlite")
+    records = [dict(r) for r in ds]
+    with open("mini_dev_sqlite.json", "w") as f:
+        json.dump(records, f, indent=2)
+    print(f"Downloaded {len(records)} records")
+except ImportError:
+    print("ERROR: datasets package not installed")
+    print("Install with: uv pip install datasets")
+    exit(1)
+except Exception as e:
+    print(f"ERROR: {e}")
+    exit(1)
+PY
+  local exit_code=$?
+  cd "${ROOT}"
+  
+  if [[ $exit_code -ne 0 ]] || [[ ! -f "${target}/mini_dev_sqlite.json" ]]; then
+    echo "Error: Failed to download BIRD Mini-Dev"
+    return 1
+  fi
+  
+  echo "BIRD Mini-Dev downloaded to ${target}"
+  echo ""
+  echo "Contents:"
+  echo "  - mini_dev_sqlite.json: 500 text-to-SQL tasks"
+  echo ""
+  echo "IMPORTANT: Database files must be downloaded separately for local execution:"
+  echo "  1. Download from: https://drive.google.com/file/d/13VLWIwpw5E3d5DUkMvzw7hvHE67a4XkG/view"
+  echo "     (or https://bird-bench.oss-cn-beijing.aliyuncs.com/minidev.zip)"
+  echo "  2. Extract to: ${target}/"
+  echo "  3. Move contents: mv ${target}/minidev/MINIDEV/* ${target}/"
+  echo ""
+  echo "The dev_databases/ folder should contain 11 SQLite databases."
+}
+
+for ds in "${DATASETS[@]}"; do
+  case $ds in
+    spider)
+      download_spider
+      ;;
+    spider2_lite)
+      download_spider2_lite
+      ;;
+    bird_minidev)
+      download_bird_minidev
+      ;;
+  esac
+  echo ""
+done
+
+echo "Dataset setup complete!"
+echo ""
+echo "Run evaluations with:"
+echo "  ./bin/nl2sql --dataset spider2_lite --data-dir ${DATA_DIR}/spider2_lite"
+echo "  ./bin/nl2sql --dataset bird_minidev --data-dir ${DATA_DIR}/bird_minidev"
